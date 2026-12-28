@@ -593,7 +593,7 @@ def load_audio_mono(audio_path: str):
 
 
 def compute_rms_from_audio(data, sample_rate: int = SAMPLE_RATE) -> float:
-    """Compute max RMS energy over 0.5s windows. Returns float in [0, 1]."""
+    """Compute max RMS energy over 0.5s windows, including any partial tail."""
     import numpy as np
 
     if len(data) == 0:
@@ -601,9 +601,13 @@ def compute_rms_from_audio(data, sample_rate: int = SAMPLE_RATE) -> float:
     win = int(0.5 * sample_rate)
     if win < 1 or len(data) < win:
         return float(np.sqrt(np.mean(data**2)))
-    n_windows = len(data) // win
-    chunks = data[: n_windows * win].reshape(n_windows, win)
-    return float(np.sqrt(np.mean(chunks**2, axis=1)).max())
+    full_end = len(data) // win * win
+    chunks = data[:full_end].reshape(-1, win)
+    rms = float(np.sqrt(np.mean(chunks**2, axis=1)).max())
+    rem = data[full_end:]
+    if len(rem) > 0:
+        rms = max(rms, float(np.sqrt(np.mean(rem**2))))
+    return rms
 
 
 def compute_rms(audio_path: str) -> float:

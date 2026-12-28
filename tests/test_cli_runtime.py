@@ -160,6 +160,22 @@ def test_transcription_resamples_audio_and_uses_source_duration(monkeypatch, sam
     assert waveform[len(waveform) // 2] == pytest.approx(0.01, abs=1e-5)
 
 
+def test_transcription_detects_speech_in_trailing_partial_window(monkeypatch):
+    sample_rate = 48000
+    source = np.zeros(38400, dtype=np.float32)
+    source[24000:] = 0.1
+    text = "speech at the end"
+    model = Mock(return_value={"text": text})
+    monkeypatch.setitem(sys.modules, "mlx_whisper", SimpleNamespace(transcribe=model))
+    monkeypatch.setattr(voice_to_text, "load_audio_mono", lambda path: (source, sample_rate))
+
+    assert voice_to_text.compute_rms_from_audio(source, sample_rate) == pytest.approx(0.1)
+    assert voice_to_text.transcribe_audio("fixture.wav", {}, mode="off") == (
+        text, text, voice_to_text.EXIT_OK
+    )
+    model.assert_called_once()
+
+
 def test_transcription_skips_empty_non_native_audio(monkeypatch):
     model = Mock()
     monkeypatch.setitem(sys.modules, "mlx_whisper", SimpleNamespace(transcribe=model))
