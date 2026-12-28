@@ -269,7 +269,7 @@ def humanize_text(text: str, mode: str) -> str:
         try:
             out = re.sub(pattern, replacement, out, flags=re.UNICODE)
         except Exception as e:
-            log("postprocess error", rule=i, error=repr(e))
+            log("postprocess error", rule=i, error=type(e).__name__)
             continue
     return out
 
@@ -310,7 +310,11 @@ def config_load():
     if cfg_path.exists():
         try:
             with open(cfg_path) as f:
-                defaults.update(json.load(f))
+                config = json.load(f)
+            if isinstance(config, dict):
+                defaults.update(config)
+            else:
+                log("config error", error="root is not an object")
         except (json.JSONDecodeError, OSError) as e:
             log("config error", error=str(e))
     else:
@@ -578,23 +582,23 @@ class Recorder:
 
 
 def load_audio_mono(audio_path: str):
-    """Load audio as mono float32 numpy array."""
+    """Load audio as a mono float32 numpy array and its sample rate."""
     import soundfile as sf
     import numpy as np
 
-    data, _sr = sf.read(audio_path, dtype="float32")
+    data, sample_rate = sf.read(audio_path, dtype="float32")
     if data.ndim > 1:
         data = data.mean(axis=1)
-    return np.ascontiguousarray(data)
+    return np.ascontiguousarray(data), sample_rate
 
 
-def compute_rms_from_audio(data) -> float:
+def compute_rms_from_audio(data, sample_rate: int = SAMPLE_RATE) -> float:
     """Compute max RMS energy over 0.5s windows. Returns float in [0, 1]."""
     import numpy as np
 
     if len(data) == 0:
         return 0.0
-    win = int(0.5 * SAMPLE_RATE)
+    win = int(0.5 * sample_rate)
     if win < 1 or len(data) < win:
         return float(np.sqrt(np.mean(data**2)))
     n_windows = len(data) // win
@@ -605,8 +609,8 @@ def compute_rms_from_audio(data) -> float:
 def compute_rms(audio_path: str) -> float:
     """Compute max RMS energy over 0.5s windows. Returns float in [0, 1]."""
     try:
-        data = load_audio_mono(audio_path)
-        return compute_rms_from_audio(data)
+        data, sample_rate = load_audio_mono(audio_path)
+        return compute_rms_from_audio(data, sample_rate)
     except Exception as e:
         log("vad error", error=str(e))
         return -1.0
@@ -616,7 +620,7 @@ def build_transcribe_kwargs(config: dict) -> dict:
     """Build mlx-whisper kwargs tuned for low-latency dictation."""
     kwargs = {
         "path_or_hf_repo": config.get("model", DEFAULT_MODEL),
-        "verbose": False,
+        "verbose": None,
         "condition_on_previous_text": False,
         "without_timestamps": True,
         "temperature": 0.0,
@@ -648,22 +652,21 @@ def transcribe_audio(
     """Transcribe audio file. Returns (clean_text, raw_text, exit_code).
 
     ``raw_text`` is the unprocessed Whisper output (after phantom filtering).
-    ``clean_text`` is ``raw_text`` after the humanizer for ``mode`` runs. The
-    caller logs the raw text and uses the clean text for output.
+    ``clean_text`` is ``raw_text`` after the humanizer for ``mode`` runs.
     """
     try:
         vad_threshold = config.get("vad_threshold", 0.005)
         rms = -1.0
 
         try:
-            audio = load_audio_mono(audio_path)
+            audio, sample_rate = load_audio_mono(audio_path)
         except Exception as e:
             log("audio load error", error=str(e))
             return "", "", EXIT_ERROR
 
-        duration_sec = len(audio) / SAMPLE_RATE
+        duration_sec = len(audio) / sample_rate
         try:
-            rms = compute_rms_from_audio(audio)
+            rms = compute_rms_from_audio(audio, sample_rate)
         except Exception as e:
             log("rms compute error", error=str(e))
             rms = 0.0
@@ -673,6 +676,11 @@ def transcribe_audio(
             if rms < vad_threshold:
                 log("vad skipped silence", rms=f"{rms:.4f}")
                 return "", "", EXIT_OK
+
+        if sample_rate != SAMPLE_RATE and len(audio):
+            from scipy.signal import resample_poly
+
+            audio = resample_poly(audio, SAMPLE_RATE, sample_rate)
 
         kwargs = build_transcribe_kwargs(config)
         log(
@@ -690,19 +698,15 @@ def transcribe_audio(
             result = mlx_whisper.transcribe(audio, **kwargs)
             text = (result.get("text") or "").strip()
         except Exception as e:
-            log("model error", error=str(e))
+            log("model error", error=type(e).__name__)
             return "", "", EXIT_MODEL_ERR
 
         if text and is_phantom_transcription(text, duration_sec, rms):
-            log("phantom filtered", text=text, duration=f"{duration_sec:.1f}s", rms=f"{rms:.4f}")
+            log("phantom filtered", chars=len(text), duration=f"{duration_sec:.1f}s", rms=f"{rms:.4f}")
             text = ""
 
         raw_text = text
         chosen_mode = mode if mode is not None else config.get(POSTPROCESS_CONFIG_KEY, DEFAULT_POSTPROCESS)
-        if raw_text:
-            first = raw_text[:80].replace("\n", " ")
-            log("raw_transcript", chars=len(raw_text), first=first)
-
         clean_text = humanize_text(raw_text, chosen_mode)
         if raw_text:
             log(
@@ -715,7 +719,7 @@ def transcribe_audio(
         log("transcribed", chars=len(clean_text))
         return clean_text, raw_text, EXIT_OK
     except Exception as e:
-        log("transcribe_audio internal error", error=str(e))
+        log("transcribe_audio internal error", error=type(e).__name__)
         return "", "", EXIT_ERROR
 
 
@@ -745,7 +749,7 @@ def transcribe_file(
 def preload_model(config: dict) -> int:
     """Load whisper model into memory. Returns exit code."""
     model = config.get("model", DEFAULT_MODEL)
-    log("serve loading", model=model)
+    log("model loading", model=model)
     try:
         from mlx_whisper.load_models import load_model
         load_model(model)
@@ -756,7 +760,7 @@ def preload_model(config: dict) -> int:
         log("model error", error=str(e))
         return EXIT_MODEL_ERR
 
-    log("serve ready", model=model)
+    log("model ready", model=model)
     return EXIT_OK
 
 
@@ -913,28 +917,14 @@ def cmd_transcribe(args, config):
 
 
 def cmd_prefetch(args, config):
-    """Pre-download model by transcribing 1s of silence."""
+    """Pre-download the model by loading it directly."""
     model = args.model or config.get("model", DEFAULT_MODEL)
     log("prefetch", model=model)
 
-    import numpy as np
-    import soundfile as sf
-
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-        tmp_path = f.name
-
-    try:
-        silence = np.zeros((SAMPLE_RATE * 1, CHANNELS), dtype=np.float32)
-        sf.write(tmp_path, silence, SAMPLE_RATE, subtype="FLOAT")
-        rc = transcribe_file(tmp_path, {"model": model, "language": None}, do_clipboard=False)
-        if rc == EXIT_OK:
-            log("prefetch complete", model=model)
-        sys.exit(rc)
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
+    rc = preload_model({"model": model})
+    if rc == EXIT_OK:
+        log("prefetch complete", model=model)
+    sys.exit(rc)
 
 
 def cmd_serve(args, config):
@@ -962,7 +952,15 @@ def cmd_serve(args, config):
             _serve_write({"text": "", "error": f"invalid json: {e}"}, args.framed)
             continue
 
-        audio_path = req.get("audio_path")
+        if not isinstance(req, dict):
+            _serve_write({"text": "", "error": "request must be a JSON object"}, args.framed)
+            continue
+
+        audio_path = req.get("audio_path", "")
+        if not isinstance(audio_path, str):
+            _serve_write({"text": "", "error": "audio_path must be a string"}, args.framed)
+            continue
+
         if not audio_path:
             _serve_write({"text": "", "error": "missing audio_path"}, args.framed)
             continue
