@@ -115,6 +115,8 @@ class PasteManager {
     }
 
     private var pendingRestore: ClipboardRestore?
+    private var clipboardRestoreWorkItem: DispatchWorkItem?
+    private let pasteboard: NSPasteboard
     private let clipboardRestoreDelay: TimeInterval = 1.5
     private let activationDelayMicros: useconds_t = 250_000
     private let focusRetryCount = 3
@@ -130,7 +132,9 @@ class PasteManager {
         "AXScrollArea",
     ]
 
-    private init() {}
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+    }
 
     func captureFrontmostApp() -> PasteTarget? {
         let target = PasteTarget(frontmost: NSWorkspace.shared.frontmostApplication)
@@ -154,10 +158,11 @@ class PasteManager {
 
     @discardableResult
     func setClipboard(text: String) -> Bool {
+        clipboardRestoreWorkItem?.cancel()
+        clipboardRestoreWorkItem = nil
         pendingRestore = nil
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        let written = pb.setString(text, forType: .string)
+        pasteboard.clearContents()
+        let written = pasteboard.setString(text, forType: .string)
         VTTLogger.log("clipboard set", ["chars": text.count, "written": written])
         return written
     }
@@ -366,9 +371,8 @@ class PasteManager {
             return false
         }
 
-        let pb = NSPasteboard.general
-        guard let restore = ClipboardRestore.temporarilyWrite(text, to: pb, replacing: pendingRestore),
-              let app = focusedApplication(for: target), pb.changeCount == restore.changeCount else {
+        guard let restore = ClipboardRestore.temporarilyWrite(text, to: pasteboard, replacing: pendingRestore),
+              let app = focusedApplication(for: target), pasteboard.changeCount == restore.changeCount else {
             return false
         }
 
@@ -380,12 +384,21 @@ class PasteManager {
         return true
     }
 
-    private func scheduleClipboardRestore(_ restore: ClipboardRestore) {
+    func scheduleClipboardRestore(_ restore: ClipboardRestore) {
+        clipboardRestoreWorkItem?.cancel()
         pendingRestore = restore
-        DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelay) { [weak self] in
-            guard let self, self.pendingRestore?.changeCount == restore.changeCount else { return }
-            self.pendingRestore = nil
-            restore.restore(to: .general)
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.restorePendingClipboardIfNeeded()
         }
+        clipboardRestoreWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelay, execute: workItem)
+    }
+
+    func restorePendingClipboardIfNeeded() {
+        clipboardRestoreWorkItem?.cancel()
+        clipboardRestoreWorkItem = nil
+        let restore = pendingRestore
+        pendingRestore = nil
+        restore?.restore(to: pasteboard)
     }
 }

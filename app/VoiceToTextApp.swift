@@ -174,6 +174,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         AppState.shared.hotkeyManager?.unregister()
         AppState.shared.recorder?.quitCleanup()
+        PasteManager.shared.restorePendingClipboardIfNeeded()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

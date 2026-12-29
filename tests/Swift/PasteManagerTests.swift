@@ -97,6 +97,25 @@ final class PasteManagerTests: XCTestCase {
         XCTAssertEqual(pasteboard.string(forType: .string), "original")
     }
 
+    func testPendingClipboardRestoreFlushesImmediatelyOnQuitUnlessClipboardChanged() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        let manager = PasteManager(pasteboard: pasteboard)
+        XCTAssertTrue(pasteboard.setString("original", forType: .string))
+
+        let restore = try XCTUnwrap(ClipboardRestore.temporarilyWrite("transcript", to: pasteboard))
+        manager.scheduleClipboardRestore(restore)
+        manager.restorePendingClipboardIfNeeded()
+        XCTAssertEqual(pasteboard.string(forType: .string), "original")
+
+        let nextRestore = try XCTUnwrap(ClipboardRestore.temporarilyWrite("next transcript", to: pasteboard))
+        manager.scheduleClipboardRestore(nextRestore)
+        pasteboard.clearContents()
+        XCTAssertTrue(pasteboard.setString("new copy", forType: .string))
+        manager.restorePendingClipboardIfNeeded()
+        XCTAssertEqual(pasteboard.string(forType: .string), "new copy")
+    }
+
     func testCompletionNotificationsUseOnlyFixedCopy() {
         let bodies = NotificationManager.TranscriptionCompletion.allCases.map(\.rawValue)
         XCTAssertEqual(bodies, ["Transcription complete", "Copied to clipboard"])
