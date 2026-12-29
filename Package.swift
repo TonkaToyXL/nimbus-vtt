@@ -23,5 +23,6 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
             ]
         ),
+        .testTarget(name: "NimbusVTTTests", dependencies: ["NimbusVTT"], path: "tests/Swift"),
     ]
 )

@@ -3,6 +3,11 @@ import UserNotifications
 class NotificationManager {
     static let shared = NotificationManager()
 
+    enum TranscriptionCompletion: String, CaseIterable {
+        case complete = "Transcription complete"
+        case copiedToClipboard = "Copied to clipboard"
+    }
+
     private var permissionRequested = false
 
     private init() {}
@@ -13,6 +18,10 @@ class NotificationManager {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
             VTTLogger.log("notification permission", ["granted": granted])
         }
+    }
+
+    func sendTranscriptionComplete(_ completion: TranscriptionCompletion) {
+        send(title: "Nimbus VTT", body: completion.rawValue)
     }
 
     func send(title: String, body: String) {

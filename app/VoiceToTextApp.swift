@@ -129,8 +129,6 @@ struct VoiceToTextApp: App {
         Divider()
 
         Button("Quit") {
-            hotkeyManager.unregister()
-            recorder.quitCleanup()
             NSApplication.shared.terminate(nil)
         }
     }
@@ -171,6 +169,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if AppState.shared.settings?.notificationsEnabled == true {
             NotificationManager.shared.requestPermission()
         }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AppState.shared.hotkeyManager?.unregister()
+        AppState.shared.recorder?.quitCleanup()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

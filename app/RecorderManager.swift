@@ -16,6 +16,155 @@ struct AudioDevice: Identifiable, Equatable {
     }
 }
 
+final class FramedIPCBuffer {
+    enum ReadError: Error {
+        case closed
+        case payloadTooLarge
+    }
+
+    private let lock = NSLock()
+    private var bytes = Data()
+    private var closed = false
+
+    func append(_ data: Data) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        bytes.append(data)
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        closed = true
+        bytes = Data()
+    }
+
+    func nextFrame() throws -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { throw ReadError.closed }
+        guard bytes.count >= 4 else { return nil }
+
+        let start = bytes.startIndex
+        let payloadStart = start + 4
+        let length = bytes[start..<payloadStart].reduce(0) { ($0 << 8) | Int($1) }
+        guard length <= 5 * 1024 * 1024 else { throw ReadError.payloadTooLarge }
+        guard bytes.count - 4 >= length else { return nil }
+
+        let end = payloadStart + length
+        let message = Data(bytes[payloadStart..<end])
+        bytes.removeFirst(4 + length)
+        return message
+    }
+}
+
+private final class WhisperServer {
+    let process = Process()
+    let stdin = Pipe()
+    let stdout = Pipe()
+    let buffer = FramedIPCBuffer()
+    let startedAt = DispatchTime.now()
+    var stopping = false
+
+    func readMessage(until deadline: DispatchTime) -> Data? {
+        while DispatchTime.now() < deadline {
+            do {
+                if let frame = try buffer.nextFrame() { return frame }
+            } catch {
+                return nil
+            }
+            guard process.isRunning else { return nil }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        return nil
+    }
+}
+
+struct TranscriptionAttempt: Equatable {
+    enum Stage {
+        case server
+        case fallback
+    }
+
+    let requestID: UUID
+    let stage: Stage
+    let deadline: DispatchTime
+
+    init(requestID: UUID = UUID(), stage: Stage, now: DispatchTime = .now()) {
+        self.requestID = requestID
+        self.stage = stage
+        self.deadline = now + .seconds(20)
+    }
+
+    func fallback(now: DispatchTime = .now()) -> Self {
+        Self(requestID: requestID, stage: .fallback, now: now)
+    }
+
+    func hasExpired(at now: DispatchTime = .now()) -> Bool {
+        now >= deadline
+    }
+}
+
+struct RecordingDirectory {
+    let url: URL
+
+    init(parent: URL = FileManager.default.temporaryDirectory) throws {
+        var template = parent.appendingPathComponent("app.nimbusvtt.NimbusVTT.XXXXXX").path.utf8CString
+        let path = try template.withUnsafeMutableBufferPointer { buffer in
+            guard let directory = mkdtemp(buffer.baseAddress!) else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            return String(cString: directory)
+        }
+        url = URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    func nextWAV() -> URL {
+        url.appendingPathComponent(UUID().uuidString).appendingPathExtension("wav")
+    }
+
+    func remove(_ file: URL) throws {
+        do {
+            try FileManager.default.removeItem(at: file)
+        } catch let error as CocoaError where error.code == .fileNoSuchFile {
+        }
+    }
+}
+
+private final class PipeRead {
+    var data = Data()
+}
+
+func collectTranscriptionOutput(
+    from process: Process,
+    stdout: Pipe,
+    stderr: Pipe,
+    completion: @escaping (Int32, Data, Data) -> Void
+) {
+    let errorOutput = PipeRead()
+    let readError = DispatchWorkItem {
+        errorOutput.data = stderr.fileHandleForReading.readDataToEndOfFile()
+    }
+    DispatchQueue.global().async(execute: readError)
+    DispatchQueue.global().async {
+        let output = stdout.fileHandleForReading.readDataToEndOfFile()
+        readError.wait()
+        process.waitUntilExit()
+        completion(process.terminationStatus, output, errorOutput.data)
+    }
+}
+
+func terminateWithEscalation(_ process: Process, grace: DispatchTimeInterval = .seconds(2)) {
+    guard process.isRunning else { return }
+    process.terminate()
+    DispatchQueue.global().asyncAfter(deadline: .now() + grace) {
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+    }
+}
+
 class RecorderManager: ObservableObject {
     enum State: String, CaseIterable {
         case idle = "VTT"
@@ -37,21 +186,18 @@ class RecorderManager: ObservableObject {
     private var recordProcess: Process?
     private var rmsBuffer = ""
     private var transcribeProcess: Process?
-    private var serverProcess: Process?
-    private var serverStdinPipe: Pipe?
-    private var serverStdoutPipe: Pipe?
+    private var stoppingFallbacks: [ObjectIdentifier: Process] = [:]
+    private var server: WhisperServer?
     private var serverReady = false
-    private let bufferLock = NSLock()
-    private var serverStdoutBuffer = Data()
     private let serverQueue = DispatchQueue(label: "app.nimbusvtt.NimbusVTT.server")
-    private var audioPath: String?
+    private var recordingDirectory: RecordingDirectory?
+    private var audioURL: URL?
+    private var pasteTarget: PasteTarget?
     private var stopWatchdogWorkItem: DispatchWorkItem?
     private var transcribeWatchdogWorkItem: DispatchWorkItem?
-    private var transcribeInFlight = false
+    private var transcriptionAttempt: TranscriptionAttempt?
     private var isQuitting = false
     private var serverRestartCount = 0
-    private var serverStartedAt: Date?
-    private var serverGeneration = 0
     private var hasRefreshedActiveMicThisSession = false
 
     weak var settings: AppSettings?
@@ -184,20 +330,22 @@ class RecorderManager: ObservableObject {
     }
 
     func startServer() {
-        guard serverProcess == nil else { return }
-        guard checkSetup() else { return }
+        guard !isQuitting, server == nil, checkSetup() else { return }
         guard let python = venvPythonPath(), let cli = cliScriptPath() else { return }
 
-        let process = Process()
-        let stdinPipe = Pipe()
-        let stdoutPipe = Pipe()
+        let session = WhisperServer()
+        guard fcntl(session.stdin.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) != -1 else {
+            VTTLogger.log("server start failed", ["reason": "could not suppress SIGPIPE", "errno": errno])
+            return
+        }
+        let process = session.process
         let errPipe = Pipe()
 
         process.executableURL = URL(fileURLWithPath: python)
         process.arguments = [cli, "serve", "--framed"]
         configureProcessEnvironment(process)
-        process.standardInput = stdinPipe
-        process.standardOutput = stdoutPipe
+        process.standardInput = session.stdin
+        process.standardOutput = session.stdout
         process.standardError = errPipe
 
         errPipe.fileHandleForReading.readabilityHandler = { handle in
@@ -214,121 +362,89 @@ class RecorderManager: ObservableObject {
         }
 
         do {
-            serverGeneration += 1
-            let startedGen = serverGeneration
-
             try process.run()
-            serverProcess = process
-            serverStdinPipe = stdinPipe
-            serverStdoutPipe = stdoutPipe
-
-            bufferLock.lock()
-            serverStdoutBuffer = Data()
-            bufferLock.unlock()
-
-            serverReady = false
-            isWhisperServerReady = false
-            serverStartedAt = Date()
-
-            stdoutPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let data = handle.availableData
-                if data.isEmpty {
-                    handle.readabilityHandler = nil
-                    return
-                }
-                self?.bufferLock.lock()
-                self?.serverStdoutBuffer.append(data)
-                self?.bufferLock.unlock()
-            }
-
-            serverQueue.async { [weak self] in
-                self?.waitForServerReady()
-            }
-
-            DispatchQueue.global().async { [weak self] in
-                process.waitUntilExit()
-                DispatchQueue.main.async {
-                    guard let self = self, self.serverGeneration == startedGen else { return }
-                    self.handleServerExit(status: process.terminationStatus)
-                }
-            }
         } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
             VTTLogger.log("server start failed", ["error": error.localizedDescription])
-        }
-    }
-
-    private func waitForServerReady() {
-        guard let msgData = readServerMessage(timeout: 120.0),
-              let msg = String(data: msgData, encoding: .utf8),
-              let json = try? JSONSerialization.jsonObject(with: Data(msg.utf8)) as? [String: Any],
-              json["ready"] as? Bool == true else {
-            DispatchQueue.main.async {
-                VTTLogger.log("server ready timeout")
-                self.serverReady = false
-                self.isWhisperServerReady = false
-            }
-            self.terminateServerForRecovery(reason: "ready timeout")
             return
         }
 
-        DispatchQueue.main.async {
-            self.serverReady = true
-            self.isWhisperServerReady = true
-            if self.lastError.contains("Whisper server crashed") {
-                self.lastError = ""
-            }
-            VTTLogger.log("server ready")
-        }
-    }
-
-    private func terminateServerForRecovery(reason: String) {
-        VTTLogger.log("server recovery requested", ["reason": reason])
+        server = session
         serverReady = false
-        DispatchQueue.main.async {
-            self.isWhisperServerReady = false
+        isWhisperServerReady = false
+        session.stdout.fileHandleForReading.readabilityHandler = { [weak session] handle in
+            let data = handle.availableData
+            guard !data.isEmpty else {
+                handle.readabilityHandler = nil
+                session?.buffer.close()
+                return
+            }
+            session?.buffer.append(data)
         }
-        if let server = serverProcess, server.isRunning {
-            server.terminate()
+
+        let readyDeadline = DispatchTime.now() + 120
+        serverQueue.async { [weak self] in
+            let ready = session.readMessage(until: readyDeadline)
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }?["ready"] as? Bool
+            DispatchQueue.main.async {
+                guard let self, self.server === session, !session.stopping else { return }
+                if ready == true, process.isRunning {
+                    self.serverReady = true
+                    self.isWhisperServerReady = true
+                    if self.lastError.contains("Whisper server crashed") {
+                        self.lastError = ""
+                    }
+                    VTTLogger.log("server ready")
+                } else {
+                    self.stopServer(session, reason: "ready timeout or invalid response")
+                }
+            }
+        }
+
+        DispatchQueue.global().async { [weak self] in
+            process.waitUntilExit()
+            DispatchQueue.main.async {
+                self?.handleServerExit(session)
+            }
         }
     }
 
-    private func handleServerExit(status: Int32) {
-        VTTLogger.log("server exited", ["status": status])
-        // If the server ran for > 30 seconds, treat it as a healthy session and
-        // reset the crash counter so a single bad boot doesn't block recovery.
-        if let start = serverStartedAt, Date().timeIntervalSince(start) > 30 {
+    private func stopServer(_ session: WhisperServer, reason: String) {
+        guard server === session, !session.stopping else { return }
+        VTTLogger.log("server recovery requested", ["reason": reason])
+        session.stopping = true
+        serverReady = false
+        isWhisperServerReady = false
+        session.buffer.close()
+        terminateWithEscalation(session.process)
+    }
+
+    private func handleServerExit(_ session: WhisperServer) {
+        guard server === session else { return }
+        VTTLogger.log("server exited", ["status": session.process.terminationStatus])
+        if DispatchTime.now() > session.startedAt + 30, !session.stopping {
             serverRestartCount = 0
         }
-        serverStartedAt = nil
-        serverProcess = nil
-        serverStdinPipe = nil
-        serverStdoutPipe?.fileHandleForReading.readabilityHandler = nil
-        serverStdoutPipe = nil
-
-        bufferLock.lock()
-        serverStdoutBuffer = Data()
-        bufferLock.unlock()
-
+        session.buffer.close()
+        session.stdout.fileHandleForReading.readabilityHandler = nil
+        server = nil
         serverReady = false
         isWhisperServerReady = false
 
         guard !isQuitting else { return }
-
-        let maxRestarts = 5
-        guard serverRestartCount < maxRestarts else {
+        guard serverRestartCount < 5 else {
             VTTLogger.log("server gave up", ["restarts": serverRestartCount])
-            DispatchQueue.main.async {
-                self.lastError = "Whisper server crashed \(self.serverRestartCount)× — check log. Use Restart Whisper Server in Settings → Transcription."
+            if state == .idle {
+                lastError = "Whisper server crashed \(serverRestartCount)× — check log. Use Restart Whisper Server in Settings → Transcription."
             }
             return
         }
 
-        // Exponential backoff: 1s, 2s, 4s, 8s, 16s
         let delay = pow(2.0, Double(serverRestartCount))
         serverRestartCount += 1
         VTTLogger.log("server restarting", ["attempt": serverRestartCount, "delay": delay])
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self = self, !self.isQuitting, self.serverProcess == nil else { return }
+            guard let self, self.server == nil else { return }
             self.startServer()
         }
     }
@@ -336,92 +452,11 @@ class RecorderManager: ObservableObject {
     func restartServer() {
         serverRestartCount = 0
         lastError = ""
-        isWhisperServerReady = false
-        serverQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.stopServerSync()
-            DispatchQueue.main.async {
-                self.startServer()
-            }
+        if let server {
+            stopServer(server, reason: "restart requested")
+        } else {
+            startServer()
         }
-    }
-
-    private func stopServerSync() {
-        guard let server = serverProcess else { return }
-        if server.isRunning {
-            serverStdinPipe?.fileHandleForWriting.closeFile()
-            server.terminate()
-            let deadline = Date().addingTimeInterval(2.0)
-            while server.isRunning && Date() < deadline {
-                Thread.sleep(forTimeInterval: 0.05)
-            }
-            if server.isRunning {
-                kill(server.processIdentifier, SIGKILL)
-            }
-        }
-        serverProcess = nil
-        serverStdinPipe = nil
-        serverStdoutPipe?.fileHandleForReading.readabilityHandler = nil
-        serverStdoutPipe = nil
-
-        bufferLock.lock()
-        serverStdoutBuffer = Data()
-        bufferLock.unlock()
-
-        DispatchQueue.main.async {
-            self.serverReady = false
-            self.isWhisperServerReady = false
-        }
-    }
-
-    private func readServerMessage(timeout: TimeInterval) -> Data? {
-        let deadline = Date().addingTimeInterval(timeout)
-
-        // Read 4-byte big-endian length prefix
-        while true {
-            guard Date() < deadline else { return nil }
-            guard serverProcess?.isRunning == true else { return nil }
-
-            bufferLock.lock()
-            let count = serverStdoutBuffer.count
-            bufferLock.unlock()
-
-            if count >= 4 { break }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-
-        bufferLock.lock()
-        let lengthData = serverStdoutBuffer.subdata(in: 0..<4)
-        let length = UInt32(bigEndian: lengthData.withUnsafeBytes { $0.load(as: UInt32.self) })
-
-        if length > 5 * 1024 * 1024 {
-            serverStdoutBuffer.removeAll()
-            bufferLock.unlock()
-            VTTLogger.log("server ipc error", ["reason": "payload too large", "size": length])
-            return nil
-        }
-        bufferLock.unlock()
-
-        // Read message body
-        while true {
-            guard Date() < deadline else { return nil }
-            guard serverProcess?.isRunning == true else { return nil }
-
-            bufferLock.lock()
-            let count = serverStdoutBuffer.count
-            bufferLock.unlock()
-
-            if count >= length + 4 { break }
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-
-        bufferLock.lock()
-        serverStdoutBuffer.removeFirst(4)
-        let message = serverStdoutBuffer.prefix(Int(length))
-        serverStdoutBuffer.removeFirst(Int(length))
-        bufferLock.unlock()
-
-        return Data(message)
     }
 
     func toggle() {
@@ -472,17 +507,21 @@ class RecorderManager: ObservableObject {
     }
 
     private func startRecording() {
-        guard state == .idle else { return }
-        guard checkSetup() else { return }
+        guard !isQuitting, state == .idle, recordProcess == nil, checkSetup() else { return }
         guard let python = venvPythonPath(), let cli = cliScriptPath() else { return }
-        guard recordProcess == nil else { return }
 
         refreshActiveMic()
 
-        let timestamp = Int(Date().timeIntervalSince1970)
-        let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("nimbusvtt_\(timestamp).wav")
-        audioPath = url.path
+        let url: URL
+        do {
+            let directory = try recordingDirectory ?? RecordingDirectory()
+            recordingDirectory = directory
+            url = directory.nextWAV()
+            audioURL = url
+        } catch {
+            lastError = "Could not create a private recording directory: \(error.localizedDescription)"
+            return
+        }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: python)
@@ -491,11 +530,10 @@ class RecorderManager: ObservableObject {
 
         let errPipe = Pipe()
         process.standardError = errPipe
-        process.standardOutput = Pipe()
-        PasteManager.shared.captureFrontmostApp()
+        process.standardOutput = FileHandle.nullDevice
+        pasteTarget = PasteManager.shared.captureFrontmostApp()
 
-        errPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
-            guard let self = self else { return }
+        errPipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
             let data = handle.availableData
             if data.isEmpty {
                 handle.readabilityHandler = nil
@@ -503,9 +541,10 @@ class RecorderManager: ObservableObject {
             }
             guard let chunk = String(data: data, encoding: .utf8) else { return }
             DispatchQueue.main.async {
+                guard let self, let process, self.recordProcess === process else { return }
                 self.rmsBuffer += chunk
                 while let nl = self.rmsBuffer.range(of: "\n") {
-                    let line = String(self.rmsBuffer[self.rmsBuffer.startIndex..<nl.lowerBound])
+                    let line = String(self.rmsBuffer[..<nl.lowerBound])
                     self.rmsBuffer = String(self.rmsBuffer[nl.upperBound...])
                     self.handleRMSLine(line)
                 }
@@ -515,6 +554,7 @@ class RecorderManager: ObservableObject {
         do {
             try process.run()
             recordProcess = process
+            rmsBuffer = ""
             state = .recording
             lastError = ""
 
@@ -524,101 +564,64 @@ class RecorderManager: ObservableObject {
 
             DispatchQueue.global().async { [weak self] in
                 process.waitUntilExit()
-                let status = process.terminationStatus
                 DispatchQueue.main.async {
-                    self?.handleRecordExit(status)
+                    self?.handleRecordExit(process)
                 }
             }
         } catch {
+            errPipe.fileHandleForReading.readabilityHandler = nil
             lastError = "Failed to start recording: \(error.localizedDescription)"
-            audioPath = nil
+            cleanupAudio()
         }
     }
 
     private func stopRecording() {
-        guard let process = recordProcess, process.isRunning else {
-            state = .idle
-            HUDManager.shared.hide()
-            recordProcess = nil
-            return
-        }
+        guard let process = recordProcess, process.isRunning, stopWatchdogWorkItem == nil else { return }
         if soundEnabled { SoundManager.shared.playStop() }
 
         let pid = process.processIdentifier
-
-        // Step 1: SIGINT (graceful)
         VTTLogger.log("stop escalation", ["step": "SIGINT", "pid": pid])
         process.interrupt()
 
-        // Watchdog: escalate to SIGTERM after 3s, SIGKILL after 5s
-        let watchdog = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            guard let proc = self.recordProcess, proc.processIdentifier == pid, proc.isRunning else { return }
-
+        let watchdog = DispatchWorkItem { [weak self, weak process] in
+            guard let self, let process, self.recordProcess === process, process.isRunning else { return }
             VTTLogger.log("stop escalation", ["step": "SIGTERM", "pid": pid])
-            kill(pid, SIGTERM)
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
-                guard let proc = self.recordProcess, proc.processIdentifier == pid, proc.isRunning else { return }
-                VTTLogger.log("stop escalation", ["step": "SIGKILL", "pid": pid])
-                kill(pid, SIGKILL)
-            }
+            terminateWithEscalation(process)
         }
         stopWatchdogWorkItem = watchdog
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: watchdog)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: watchdog)
     }
 
-    private func handleRecordExit(_ status: Int32) {
+    private func handleRecordExit(_ process: Process) {
+        guard !isQuitting, recordProcess === process else { return }
         recordProcess = nil
         stopWatchdogWorkItem?.cancel()
         stopWatchdogWorkItem = nil
+        let status = process.terminationStatus
         VTTLogger.log("record process exited", ["status": status])
 
-        guard let path = audioPath else {
-            state = .idle
-            HUDManager.shared.hide()
-            audioPath = nil
-            return
-        }
-
-        if status == 0 {
-            transcribe(path: path)
+        if status == 0, let audioURL {
+            transcribe(audioURL)
         } else {
-            lastError = "Recording exited with code \(status)"
-            VTTLogger.log("recording error", ["code": status])
+            if status != 0 {
+                lastError = "Recording exited with code \(status)"
+                VTTLogger.log("recording error", ["code": status])
+            }
+            cleanupAudio()
             state = .idle
             HUDManager.shared.hide()
-            audioPath = nil
-            try? FileManager.default.removeItem(atPath: path)
         }
     }
 
-    private func beginTranscribeWatchdog() {
-        transcribeWatchdogWorkItem?.cancel()
-        let watchdog = DispatchWorkItem { [weak self] in
-            guard let self = self, self.state == .transcribing else { return }
-            VTTLogger.log("transcribe watchdog", ["action": "force_reset"])
-            self.transcribeProcess?.terminate()
-            self.serverReady = false
-            self.isWhisperServerReady = false
-            self.lastError = "Transcription timed out"
-            self.resetTranscribeState()
-            self.state = .idle
-            self.audioPath = nil
-            HUDManager.shared.hide()
+    private func cleanupAudio() {
+        pasteTarget = nil
+        guard let audioURL else { return }
+        self.audioURL = nil
+        do {
+            try recordingDirectory?.remove(audioURL)
+        } catch {
+            VTTLogger.log("recording cleanup failed", ["error": error.localizedDescription])
         }
-        transcribeWatchdogWorkItem = watchdog
-        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0, execute: watchdog)
-    }
-
-    private func resetTranscribeState() {
-        transcribeInFlight = false
-        cancelTranscribeWatchdog()
-    }
-
-    private func cancelTranscribeWatchdog() {
-        transcribeWatchdogWorkItem?.cancel()
-        transcribeWatchdogWorkItem = nil
     }
 
     private func handleRMSLine(_ line: String) {
@@ -633,97 +636,114 @@ class RecorderManager: ObservableObject {
         HUDManager.shared.pushAudioLevel(level)
     }
 
-    private func transcribe(path: String) {
-        guard !transcribeInFlight else {
-            VTTLogger.log("transcribe skipped", ["reason": "already in flight"])
-            return
-        }
-        transcribeInFlight = true
+    private func transcribe(_ audioURL: URL) {
+        guard transcriptionAttempt == nil else { return }
         state = .transcribing
         HUDManager.shared.showTranscribing()
-        beginTranscribeWatchdog()
         if notificationsEnabled { NotificationManager.shared.send(title: "Nimbus VTT", body: "Transcribing\u{2026}") }
 
-        if serverReady, serverProcess?.isRunning == true {
-            transcribeViaServer(path: path)
-        } else {
-            transcribeViaSubprocess(path: path)
-        }
-    }
-
-    private func transcribeViaServer(path: String) {
         let mode = settings?.postprocessMode ?? AppSettings.defaultPostprocessMode
+        if serverReady, let server, server.process.isRunning {
+            let attempt = TranscriptionAttempt(stage: .server)
+            activateAttempt(attempt) { [weak self, weak server] in
+                self?.fallback(from: attempt, audioURL: audioURL, mode: mode, stopping: server)
+            }
+            transcribeViaServer(audioURL, mode: mode, attempt: attempt, session: server)
+        } else {
+            transcribeViaSubprocess(audioURL, mode: mode, attempt: TranscriptionAttempt(stage: .fallback))
+        }
+    }
+
+    private func activateAttempt(_ attempt: TranscriptionAttempt, onTimeout: @escaping () -> Void) {
+        transcribeWatchdogWorkItem?.cancel()
+        transcriptionAttempt = attempt
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard self?.transcriptionAttempt == attempt else { return }
+            onTimeout()
+        }
+        transcribeWatchdogWorkItem = watchdog
+        DispatchQueue.main.asyncAfter(deadline: attempt.deadline, execute: watchdog)
+    }
+
+    private func clearTranscription() {
+        transcribeWatchdogWorkItem?.cancel()
+        transcribeWatchdogWorkItem = nil
+        transcriptionAttempt = nil
+        transcribeProcess = nil
+        cleanupAudio()
+    }
+
+    private func failTranscription(_ error: String) {
+        clearTranscription()
+        lastError = error
+        state = .idle
+        HUDManager.shared.hide()
+    }
+
+    private func fallback(
+        from attempt: TranscriptionAttempt,
+        audioURL: URL,
+        mode: String,
+        stopping session: WhisperServer?
+    ) {
+        guard transcriptionAttempt == attempt else { return }
+        if let session {
+            stopServer(session, reason: "transcription response timed out or failed")
+        }
+        transcribeViaSubprocess(audioURL, mode: mode, attempt: attempt.fallback())
+    }
+
+    private func transcribeViaServer(
+        _ audioURL: URL,
+        mode: String,
+        attempt: TranscriptionAttempt,
+        session: WhisperServer
+    ) {
         serverQueue.async { [weak self] in
-            guard let self = self,
-                  self.serverReady,
-                  let stdin = self.serverStdinPipe?.fileHandleForWriting else {
-                DispatchQueue.main.async {
-                    self?.transcribeViaSubprocess(path: path)
-                }
-                return
-            }
-
-            var request = Data()
-            var payload: [String: Any] = ["audio_path": path]
-            payload["mode"] = mode
-            if let data = try? JSONSerialization.data(withJSONObject: payload) {
-                request = data
-            }
-            request.append(0x0A)
-
-            do {
-                try stdin.write(contentsOf: request)
-            } catch {
-                VTTLogger.log("server stdin write failed", ["error": error.localizedDescription])
-                self.terminateServerForRecovery(reason: "stdin write failed")
-                DispatchQueue.main.async {
-                    self.transcribeViaSubprocess(path: path)
-                }
-                return
-            }
-
-            let responseData = self.readServerMessage(timeout: 20.0)
-
-            let text: String
-            if let responseData,
-               let resp = String(data: responseData, encoding: .utf8),
-               let json = try? JSONSerialization.jsonObject(with: Data(resp.utf8)) as? [String: Any] {
-                text = (json["text"] as? String)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if let error = json["error"] as? String, !error.isEmpty {
-                    VTTLogger.log("server transcribe error", ["error": error])
-                    DispatchQueue.main.async {
-                        self.lastError = "Transcription failed: \(error)"
+            var response: [String: Any]?
+            if !attempt.hasExpired(), session.process.isRunning {
+                do {
+                    var request = try JSONSerialization.data(withJSONObject: ["audio_path": audioURL.path, "mode": mode])
+                    request.append(0x0A)
+                    try session.stdin.fileHandleForWriting.write(contentsOf: request)
+                    if let data = session.readMessage(until: attempt.deadline) {
+                        response = try JSONSerialization.jsonObject(with: data) as? [String: Any]
                     }
+                } catch {
+                    VTTLogger.log("server request failed", ["error": error.localizedDescription])
                 }
-            } else {
-                VTTLogger.log("server response timeout")
-                self.terminateServerForRecovery(reason: "response timeout or malformed json")
-                DispatchQueue.main.async {
-                    self.transcribeViaSubprocess(path: path)
-                }
-                return
             }
 
+            let text = (response?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let error = response?["error"] as? String
             DispatchQueue.main.async {
-                self.handleTranscriptionComplete(text: text, audioPath: path)
+                guard let self, self.transcriptionAttempt == attempt else { return }
+                guard !attempt.hasExpired(), let text else {
+                    self.fallback(from: attempt, audioURL: audioURL, mode: mode, stopping: session)
+                    return
+                }
+                if let error, !error.isEmpty {
+                    VTTLogger.log("server transcribe error", ["error": error])
+                    self.failTranscription("Transcription failed: \(error)")
+                    return
+                }
+                self.handleTranscriptionComplete(text: text)
             }
         }
     }
 
-    private func transcribeViaSubprocess(path: String) {
+    private func transcribeViaSubprocess(_ audioURL: URL, mode: String, attempt: TranscriptionAttempt) {
+        activateAttempt(attempt) { [weak self] in
+            self?.timeoutFallback()
+        }
         guard let python = venvPythonPath(), let cli = cliScriptPath() else {
-            lastError = "Setup incomplete."
-            state = .idle
-            resetTranscribeState()
-            HUDManager.shared.hide()
+            failTranscription("Setup incomplete.")
             return
         }
 
-        let mode = settings?.postprocessMode ?? AppSettings.defaultPostprocessMode
         let process = Process()
         process.executableURL = URL(fileURLWithPath: python)
-        process.arguments = [cli, "transcribe", "--input", path, "--mode", mode]
+        process.arguments = [cli, "transcribe", "--input", audioURL.path, "--mode", mode]
         configureProcessEnvironment(process)
 
         let outPipe = Pipe()
@@ -735,47 +755,43 @@ class RecorderManager: ObservableObject {
             try process.run()
             transcribeProcess = process
 
-            DispatchQueue.global().async { [weak self] in
-                process.waitUntilExit()
-                let status = process.terminationStatus
-                let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-                let text = String(data: outData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                let stderr = String(data: errData, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
+            collectTranscriptionOutput(from: process, stdout: outPipe, stderr: errPipe) { [weak self] status, output, diagnostics in
+                let text = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                let stderr = String(decoding: diagnostics, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    if status != 0 {
-                        VTTLogger.log("subprocess transcribe failed", ["status": status, "stderr": stderr])
-                        self.lastError = "Transcription failed (exit \(status)): \(stderr.isEmpty ? "unknown error" : stderr)"
-                        self.state = .idle
-                        self.audioPath = nil
-                        try? FileManager.default.removeItem(atPath: path)
-                        self.resetTranscribeState()
-                        HUDManager.shared.hide()
+                    guard let self else { return }
+                    self.stoppingFallbacks.removeValue(forKey: ObjectIdentifier(process))
+                    guard self.transcriptionAttempt == attempt else { return }
+                    guard !attempt.hasExpired() else {
+                        self.timeoutFallback()
                         return
                     }
-                    self.handleTranscriptionComplete(text: text, audioPath: path)
+                    guard status == 0 else {
+                        VTTLogger.log("subprocess transcribe failed", ["status": status, "stderr": stderr])
+                        self.failTranscription("Transcription failed (exit \(status)): \(stderr.isEmpty ? "unknown error" : stderr)")
+                        return
+                    }
+                    self.handleTranscriptionComplete(text: text)
                 }
             }
         } catch {
-            lastError = "Transcription failed: \(error.localizedDescription)"
-            state = .idle
-            audioPath = nil
-            try? FileManager.default.removeItem(atPath: path)
-            resetTranscribeState()
-            HUDManager.shared.hide()
+            failTranscription("Transcription failed: \(error.localizedDescription)")
         }
     }
 
-    private func handleTranscriptionComplete(text: String, audioPath: String) {
-        resetTranscribeState()
+    private func timeoutFallback() {
+        VTTLogger.log("transcribe watchdog", ["action": "fallback timeout"])
+        if let process = transcribeProcess, process.isRunning {
+            stoppingFallbacks[ObjectIdentifier(process)] = process
+            terminateWithEscalation(process)
+        }
+        failTranscription("Transcription timed out")
+    }
+
+    private func handleTranscriptionComplete(text: String) {
+        let target = pasteTarget
+        clearTranscription()
         lastTranscription = text
-        transcribeProcess = nil
-        self.audioPath = nil
-        try? FileManager.default.removeItem(atPath: audioPath)
 
         if text.isEmpty {
             VTTLogger.log("transcribed chars=0")
@@ -798,55 +814,65 @@ class RecorderManager: ObservableObject {
             transcriptionHistory = Array(transcriptionHistory.prefix(5))
         }
 
-        PasteManager.shared.setClipboard(text: text)
-        VTTLogger.log("clipboard success", ["reason": "pre_paste_copy", "chars": text.count])
-
         // Hide HUD before paste so the floating panel does not compete for focus.
         HUDManager.shared.hide()
 
-        if outputMode == "paste" {
-            let pasted = PasteManager.shared.paste(text: text)
-            if pasted {
-                VTTLogger.log("paste success")
+        let pasteManager = PasteManager.shared
+        let wantsPaste = outputMode == "paste"
+        let result = wantsPaste ? pasteManager.paste(text: text, target: target) : .notPasted
+        var notice: NotificationManager.TranscriptionCompletion = .complete
+        if result == .notPasted {
+            if pasteManager.setClipboard(text: text) {
+                notice = .copiedToClipboard
+                if wantsPaste { lastError = "Paste unavailable \u{2014} text copied to clipboard" }
+            } else {
+                lastError = "Could not copy text to the clipboard"
             }
-            if !pasted {
-                VTTLogger.log("paste fallback clipboard")
-                PasteManager.shared.setClipboard(text: text)
-                lastError = "Paste failed \u{2014} text copied to clipboard"
-            }
-        } else {
-            PasteManager.shared.setClipboard(text: text)
-            VTTLogger.log("clipboard success")
         }
 
-        accessibilityGranted = PasteManager.shared.isAccessibilityTrusted()
+        accessibilityGranted = pasteManager.isAccessibilityTrusted()
 
         if soundEnabled { SoundManager.shared.playDone() }
         if notificationsEnabled {
-            NotificationManager.shared.send(title: "Nimbus VTT", body: String(text.prefix(80)))
+            NotificationManager.shared.sendTranscriptionComplete(notice)
         }
 
         state = .idle
-        HUDManager.shared.showPasted(chars: text.count)
+        if result == .inserted { HUDManager.shared.showPasted(chars: text.count) }
     }
 
     func quitCleanup() {
+        guard !isQuitting else { return }
         isQuitting = true
-        recordProcess?.interrupt()
-        if let path = audioPath {
-            try? FileManager.default.removeItem(atPath: path)
-            audioPath = nil
-        }
-        DispatchQueue.global().async { [weak self] in
-            guard let self = self else { return }
-            if let proc = self.recordProcess, proc.isRunning {
-                Thread.sleep(forTimeInterval: 1.0)
-                kill(proc.processIdentifier, SIGTERM)
-            }
-        }
-        transcribeProcess?.terminate()
-        stopServerSync()
+        stopWatchdogWorkItem?.cancel()
+        transcribeWatchdogWorkItem?.cancel()
+        transcriptionAttempt = nil
+        server?.buffer.close()
 
+        let processes = [recordProcess, transcribeProcess, server?.process].compactMap { $0 }
+            + Array(stoppingFallbacks.values)
+        if let recordProcess, recordProcess.isRunning {
+            recordProcess.interrupt()
+        }
+        for process in [transcribeProcess, server?.process].compactMap({ $0 }) where process.isRunning {
+            process.terminate()
+        }
+        let deadline = DispatchTime.now() + .seconds(2)
+        while processes.contains(where: \.isRunning), DispatchTime.now() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        for process in processes where process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+        }
+        for process in processes {
+            process.waitUntilExit()
+        }
+
+        recordProcess = nil
+        clearTranscription()
+        if let recordingDirectory {
+            try? FileManager.default.removeItem(at: recordingDirectory.url)
+        }
         HUDManager.shared.hide()
     }
 }
