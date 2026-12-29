@@ -1,12 +1,122 @@
 import AppKit
 import ApplicationServices
 
+protocol PasteTargetApplication: AnyObject {
+    var processIdentifier: pid_t { get }
+    var isTerminated: Bool { get }
+}
+
+extension NSRunningApplication: PasteTargetApplication {}
+
+typealias PasteTarget = CapturedPasteTarget<NSRunningApplication>
+
+struct CapturedPasteTarget<Application: PasteTargetApplication> {
+    let application: Application
+
+    init?(frontmost: Application?, ownPID: pid_t = ProcessInfo.processInfo.processIdentifier) {
+        guard let frontmost, frontmost.processIdentifier > 0,
+              frontmost.processIdentifier != ownPID, !frontmost.isTerminated else { return nil }
+        application = frontmost
+    }
+
+    func resolve(frontmostPID: pid_t?) -> Application? {
+        guard !application.isTerminated, application.processIdentifier == frontmostPID else { return nil }
+        return application
+    }
+}
+
+struct ClipboardSnapshot {
+    private let items: [[(NSPasteboard.PasteboardType, Data)]]
+
+    fileprivate init?(from pasteboard: NSPasteboard) {
+        var items: [[(NSPasteboard.PasteboardType, Data)]] = []
+        for item in pasteboard.pasteboardItems ?? [] {
+            var representations: [(NSPasteboard.PasteboardType, Data)] = []
+            for type in item.types {
+                guard let data = item.data(forType: type) else { return nil }
+                representations.append((type, data))
+            }
+            items.append(representations)
+        }
+        self.items = items
+    }
+
+    fileprivate func restore(to pasteboard: NSPasteboard, ifUnchangedSince changeCount: Int) -> Bool {
+        let restoredItems = items.map { representations in
+            let item = NSPasteboardItem()
+            for (type, data) in representations {
+                item.setData(data, forType: type)
+            }
+            return item
+        }
+        guard pasteboard.changeCount == changeCount else { return false }
+        let restoreCount = pasteboard.clearContents()
+        guard !restoredItems.isEmpty else { return true }
+        guard pasteboard.changeCount == restoreCount else { return false }
+        return pasteboard.writeObjects(restoredItems)
+    }
+}
+
+struct ClipboardRestore {
+    private let snapshot: ClipboardSnapshot
+    let changeCount: Int
+
+    static func temporarilyWrite(
+        _ text: String, to pasteboard: NSPasteboard, replacing previous: Self? = nil
+    ) -> Self? {
+        let before = pasteboard.changeCount
+        let snapshot = previous.flatMap { $0.changeCount == before ? $0.snapshot : nil }
+            ?? ClipboardSnapshot(from: pasteboard)
+        guard let snapshot, pasteboard.changeCount == before else { return nil }
+        let written = pasteboard.clearContents()
+        guard pasteboard.changeCount == written else { return nil }
+        guard pasteboard.setString(text, forType: .string) else {
+            _ = snapshot.restore(to: pasteboard, ifUnchangedSince: written)
+            return nil
+        }
+        let after = pasteboard.changeCount
+        guard after == written else { return nil }
+        return Self(snapshot: snapshot, changeCount: after)
+    }
+
+    @discardableResult
+    func restore(to pasteboard: NSPasteboard) -> Bool {
+        snapshot.restore(to: pasteboard, ifUnchangedSince: changeCount)
+    }
+}
+
+func replacingUTF16Range(in value: String, range: NSRange, with text: String) -> String {
+    let value = value as NSString
+    let location = min(max(0, range.location), value.length)
+    let length = min(max(0, range.length), value.length - location)
+    var start = location
+    var end = location + length
+
+    func bisectsSurrogatePair(_ index: Int) -> Bool {
+        index > 0 && index < value.length && (0xDC00...0xDFFF).contains(value.character(at: index))
+    }
+
+    if bisectsSurrogatePair(start) { start -= 1 }
+    if length == 0 {
+        end = start
+    } else if bisectsSurrogatePair(end) {
+        end += 1
+    }
+    return value.replacingCharacters(in: NSRange(location: start, length: end - start), with: text)
+}
+
 class PasteManager {
     static let shared = PasteManager()
 
-    private var frontmostApp: NSRunningApplication?
-    private var savedClipboard: [(NSPasteboard.PasteboardType, Data)]?
-    private var clipboardGeneration = 0
+    enum Result {
+        case inserted
+        case commandSent
+        case notPasted
+    }
+
+    private var pendingRestore: ClipboardRestore?
+    private var clipboardRestoreWorkItem: DispatchWorkItem?
+    private let pasteboard: NSPasteboard
     private let clipboardRestoreDelay: TimeInterval = 1.5
     private let activationDelayMicros: useconds_t = 250_000
     private let focusRetryCount = 3
@@ -22,19 +132,19 @@ class PasteManager {
         "AXScrollArea",
     ]
 
-    private init() {}
+    init(pasteboard: NSPasteboard = .general) {
+        self.pasteboard = pasteboard
+    }
 
-    func captureFrontmostApp() {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return }
-        guard !isSelf(app) else {
-            VTTLogger.log("capture skipped", ["reason": "frontmost is self"])
-            return
+    func captureFrontmostApp() -> PasteTarget? {
+        let target = PasteTarget(frontmost: NSWorkspace.shared.frontmostApplication)
+        if let app = target?.application {
+            VTTLogger.log(
+                "captured frontmost app",
+                ["name": app.localizedName ?? "unknown", "bundle": app.bundleIdentifier ?? "unknown", "pid": app.processIdentifier]
+            )
         }
-        frontmostApp = app
-        VTTLogger.log(
-            "captured frontmost app",
-            ["name": app.localizedName ?? "unknown", "bundle": app.bundleIdentifier ?? "unknown", "pid": app.processIdentifier]
-        )
+        return target
     }
 
     func isAccessibilityTrusted() -> Bool {
@@ -46,132 +156,86 @@ class PasteManager {
         _ = AXIsProcessTrustedWithOptions(options)
     }
 
-    func saveClipboard() {
-        clipboardGeneration += 1
-        let pb = NSPasteboard.general
-        var saved: [(NSPasteboard.PasteboardType, Data)] = []
-        if let types = pb.types {
-            for type in types {
-                if let data = pb.data(forType: type) {
-                    saved.append((type, data))
-                }
-            }
+    @discardableResult
+    func setClipboard(text: String) -> Bool {
+        clipboardRestoreWorkItem?.cancel()
+        clipboardRestoreWorkItem = nil
+        pendingRestore = nil
+        pasteboard.clearContents()
+        let written = pasteboard.setString(text, forType: .string)
+        VTTLogger.log("clipboard set", ["chars": text.count, "written": written])
+        return written
+    }
+
+    func paste(text: String, target: PasteTarget?) -> Result {
+        guard let target, !target.application.isTerminated else {
+            VTTLogger.log("paste skipped", ["reason": "no captured target"])
+            return .notPasted
         }
-        savedClipboard = saved.isEmpty ? nil : saved
-        VTTLogger.log("clipboard saved", ["items": saved.count, "gen": clipboardGeneration])
-    }
-
-    func restoreClipboard() {
-        guard let saved = savedClipboard else { return }
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        for (type, data) in saved {
-            pb.setData(data, forType: type)
-        }
-        VTTLogger.log("clipboard restored", ["items": saved.count])
-        savedClipboard = nil
-    }
-
-    func setClipboard(text: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        VTTLogger.log("clipboard set", ["chars": text.count])
-    }
-
-    func paste(text: String) -> Bool {
         guard isAccessibilityTrusted() else {
             VTTLogger.log("permission missing", ["type": "accessibility"])
             requestAccessibility()
-            return false
+            return .notPasted
         }
 
-        guard let app = resolveTargetApp() else {
-            VTTLogger.log("paste skipped", ["reason": "no target app"])
-            return false
+        if focusedApplication(for: target) == nil {
+            _ = target.application.activate(options: [.activateAllWindows])
+            usleep(activationDelayMicros)
+        }
+        guard focusedApplication(for: target) != nil else {
+            VTTLogger.log("paste skipped", ["reason": "captured target not frontmost"])
+            return .notPasted
         }
 
-        activate(app)
-
-        // Direct AX insertion — never touches the clipboard.
-        if let method = insertDirectly(into: app, text: text) {
+        if let method = insertDirectly(into: target, text: text) {
             VTTLogger.log("paste success", ["method": method])
-            return true
+            return .inserted
         }
 
-        // Clipboard + exactly one Cmd+V fallback.
-        saveClipboard()
-        let restoreGen = clipboardGeneration
-        setClipboard(text: text)
-        let expectedClipboard = text
-        activate(app)
-
-        if simulateCommandV(into: app, expectedText: expectedClipboard) {
-            scheduleClipboardRestore(generation: restoreGen)
-            VTTLogger.log("paste success", ["method": "cmd_v"])
-            return true
+        guard sendCommandV(to: target, text: text) else {
+            VTTLogger.log("paste skipped", ["reason": "could not send paste command"])
+            return .notPasted
         }
-
-        savedClipboard = nil
-        VTTLogger.log("paste failed", ["target": app.localizedName ?? "unknown"])
-        return false
+        VTTLogger.log("paste command sent")
+        return .commandSent
     }
 
-    // MARK: - Target resolution
-
-    private func resolveTargetApp() -> NSRunningApplication? {
-        if let stored = frontmostApp, !stored.isTerminated, !isSelf(stored) {
-            return stored
-        }
-
-        if let current = NSWorkspace.shared.frontmostApplication,
-           !current.isTerminated,
-           !isSelf(current) {
-            VTTLogger.log("paste target fallback", [
-                "name": current.localizedName ?? "unknown",
-                "reason": "captured target unavailable"
-            ])
-            frontmostApp = current
-            return current
-        }
-
-        return nil
+    private func focusedApplication(for target: PasteTarget) -> NSRunningApplication? {
+        target.resolve(frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
     }
 
-    private func isSelf(_ app: NSRunningApplication) -> Bool {
-        app.bundleIdentifier == Bundle.main.bundleIdentifier
-    }
-
-    private func activate(_ app: NSRunningApplication) {
-        _ = app.activate(options: [.activateAllWindows])
-        usleep(activationDelayMicros)
+    private func canInsert(into element: AXUIElement, target: PasteTarget) -> Bool {
+        var pid: pid_t = 0
+        return AXUIElementGetPid(element, &pid) == .success
+            && focusedApplication(for: target)?.processIdentifier == pid
     }
 
     // MARK: - Direct AX insertion
 
-    private func insertDirectly(into app: NSRunningApplication, text: String) -> String? {
+    private func insertDirectly(into target: PasteTarget, text: String) -> String? {
         for attempt in 1...focusRetryCount {
             if attempt > 1 {
-                activate(app)
                 usleep(focusRetryDelayMicros)
             }
 
+            guard let app = focusedApplication(for: target) else { return nil }
             guard let element = focusedElement(in: app) else {
                 VTTLogger.log("paste ax no focus", ["attempt": attempt])
                 continue
             }
 
-            if insertViaSelectedText(element, text: text) {
+            if insertViaSelectedText(element, text: text, target: target) {
                 return "ax_selected_text"
             }
 
-            if insertViaValue(element, text: text) {
+            if insertViaValue(element, text: text, target: target) {
                 return "ax_value"
             }
 
             // Try editable descendant (Terminal, some Electron views)
             if let child = firstEditableChild(of: element),
-               insertViaSelectedText(child, text: text) || insertViaValue(child, text: text) {
+               insertViaSelectedText(child, text: text, target: target)
+                || insertViaValue(child, text: text, target: target) {
                 return "ax_descendant"
             }
         }
@@ -228,12 +292,12 @@ class PasteManager {
         return false
     }
 
-    private func insertViaSelectedText(_ element: AXUIElement, text: String) -> Bool {
+    private func insertViaSelectedText(_ element: AXUIElement, text: String, target: PasteTarget) -> Bool {
         guard isEditable(element) else { return false }
 
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &settable) == .success,
-              settable.boolValue else {
+              settable.boolValue, canInsert(into: element, target: target) else {
             return false
         }
 
@@ -241,7 +305,7 @@ class PasteManager {
         return err == .success
     }
 
-    private func insertViaValue(_ element: AXUIElement, text: String) -> Bool {
+    private func insertViaValue(_ element: AXUIElement, text: String, target: PasteTarget) -> Bool {
         var settable = DarwinBoolean(false)
         guard AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable) == .success,
               settable.boolValue else {
@@ -249,20 +313,15 @@ class PasteManager {
         }
 
         var valueRef: CFTypeRef?
-        let currentValue: String
-        if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
-           let value = valueRef as? String {
-            currentValue = value
-        } else {
-            currentValue = ""
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
+              let currentValue = valueRef as? String else {
+            return false
         }
 
-        let insertLocation = selectedTextLocation(in: element, fallback: currentValue.count)
-        let safeLocation = min(max(0, insertLocation), currentValue.count)
-        let index = currentValue.index(currentValue.startIndex, offsetBy: safeLocation)
-        var newValue = currentValue
-        newValue.insert(contentsOf: text, at: index)
+        let selection = selectedTextRange(in: element) ?? NSRange(location: currentValue.utf16.count, length: 0)
+        let newValue = replacingUTF16Range(in: currentValue, range: selection, with: text)
 
+        guard canInsert(into: element, target: target) else { return false }
         let err = AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, newValue as CFTypeRef)
         return err == .success
     }
@@ -284,58 +343,62 @@ class PasteManager {
         return nil
     }
 
-    private func selectedTextLocation(in element: AXUIElement, fallback: Int) -> Int {
+    private func selectedTextRange(in element: AXUIElement) -> NSRange? {
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let axValue = rangeRef else {
-            return fallback
+              let axValue = rangeRef, CFGetTypeID(axValue) == AXValueGetTypeID() else {
+            return nil
         }
 
-        guard CFGetTypeID(axValue) == AXValueGetTypeID() else { return fallback }
         let typedValue = axValue as! AXValue
         var range = CFRange()
         guard AXValueGetType(typedValue) == .cfRange,
               AXValueGetValue(typedValue, .cfRange, &range) else {
-            return fallback
+            return nil
         }
-        return range.location
+        return NSRange(location: range.location, length: range.length)
     }
 
     // MARK: - Cmd+V fallback
 
-    private func simulateCommandV(into app: NSRunningApplication, expectedText: String) -> Bool {
-        activate(app)
-
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
-            VTTLogger.log("cmd+v aborted", ["reason": "focus shifted before paste"])
-            return false
-        }
+    private func sendCommandV(to target: PasteTarget, text: String) -> Bool {
+        guard CGPreflightPostEventAccess(), focusedApplication(for: target) != nil else { return false }
 
         let source = CGEventSource(stateID: .hidSystemState)
         let vKeyCode: CGKeyCode = 9
-
-        let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true)
-        cmdDown?.flags = .maskCommand
-        let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false)
-        cmdUp?.flags = .maskCommand
-
-        cmdDown?.post(tap: .cgSessionEventTap)
-        cmdUp?.post(tap: .cgSessionEventTap)
-
-        // Verify the paste succeeded by checking the clipboard reflects our text.
-        usleep(150_000)
-        let pasted = NSPasteboard.general.string(forType: .string) ?? ""
-        let ok = pasted == expectedText
-        if !ok {
-            VTTLogger.log("cmd+v verification failed", ["expected_chars": expectedText.count, "actual_chars": pasted.count])
+        guard let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: true),
+              let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: vKeyCode, keyDown: false) else {
+            return false
         }
-        return ok
+
+        guard let restore = ClipboardRestore.temporarilyWrite(text, to: pasteboard, replacing: pendingRestore),
+              let app = focusedApplication(for: target), pasteboard.changeCount == restore.changeCount else {
+            return false
+        }
+
+        cmdDown.flags = .maskCommand
+        cmdUp.flags = .maskCommand
+        cmdDown.postToPid(app.processIdentifier)
+        cmdUp.postToPid(app.processIdentifier)
+        scheduleClipboardRestore(restore)
+        return true
     }
 
-    private func scheduleClipboardRestore(generation: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelay) { [weak self] in
-            guard let self = self, self.clipboardGeneration == generation else { return }
-            self.restoreClipboard()
+    func scheduleClipboardRestore(_ restore: ClipboardRestore) {
+        clipboardRestoreWorkItem?.cancel()
+        pendingRestore = restore
+        let workItem = DispatchWorkItem { [weak self] in
+            self?.restorePendingClipboardIfNeeded()
         }
+        clipboardRestoreWorkItem = workItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + clipboardRestoreDelay, execute: workItem)
+    }
+
+    func restorePendingClipboardIfNeeded() {
+        clipboardRestoreWorkItem?.cancel()
+        clipboardRestoreWorkItem = nil
+        let restore = pendingRestore
+        pendingRestore = nil
+        restore?.restore(to: pasteboard)
     }
 }
