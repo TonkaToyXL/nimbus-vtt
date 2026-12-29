@@ -727,6 +727,7 @@ class RecorderManager: ObservableObject {
                     self.failTranscription("Transcription failed: \(error)")
                     return
                 }
+                self.serverRestartCount = 0
                 self.handleTranscriptionComplete(text: text)
             }
         }
